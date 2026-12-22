@@ -100,18 +100,29 @@ struct FtpReply {
     QString text;              // every line of the reply
     bool ok() const { return code >= 200 && code < 400; }
 };
-struct RemoteEntry { QString name, target; qint64 size = -1; bool isDir = false, isLink = false; QString modified; };
+struct RemoteEntry { QString name, target; qint64 size = -1; bool isDir = false, isLink = false; QString modified; int mode = -1; };   // mode: permission bits, -1 = unknown
+// "rwxr-xr--" (+ s/S/t/T) -> octal permission bits
+static int modeFromRwx(const QString &p) {
+    if (p.size() != 9) return -1;
+    int m = 0;
+    for (int i = 0; i < 9; i++) { const QChar c = p[i]; const int bit = 1 << (8 - i);
+        if (c == 'r' || c == 'w' || c == 'x' || c == 's' || c == 't') m |= bit; }
+    if (p[2] == 's' || p[2] == 'S') m |= 04000;
+    if (p[5] == 's' || p[5] == 'S') m |= 02000;
+    if (p[8] == 't' || p[8] == 'T') m |= 01000;
+    return m;
+}
 
 // Parses one LIST line (Unix "ls -l" style or Windows/IIS style). Returns false for totals / junk.
 static bool parseListLine(const QString &l, RemoteEntry &e) {
     static const QRegularExpression win("^(\\d{2}-\\d{2}-\\d{2,4})\\s+(\\d{1,2}:\\d{2}(?:[AP]M)?)\\s+(<DIR>|\\d+)\\s+(.+)$", QRegularExpression::CaseInsensitiveOption);
-    static const QRegularExpression unix_("^([dlcbps-])[rwxsStT-]{9}\\S*\\s+\\d+\\s+\\S+\\s+(?:\\S+\\s+)?(\\d+)\\s+(\\w{3}\\s+\\d{1,2}\\s+(?:\\d{1,2}:\\d{2}|\\d{4}))\\s+(.+)$");
+    static const QRegularExpression unix_("^([dlcbps-])([rwxsStT-]{9})\\S*\\s+\\d+\\s+\\S+\\s+(?:\\S+\\s+)?(\\d+)\\s+(\\w{3}\\s+\\d{1,2}\\s+(?:\\d{1,2}:\\d{2}|\\d{4}))\\s+(.+)$");
     QRegularExpressionMatch m = win.match(l);
     if (m.hasMatch()) { e.isDir = m.captured(3).toUpper() == "<DIR>"; e.size = e.isDir ? -1 : m.captured(3).toLongLong(); e.name = m.captured(4).trimmed(); e.modified = m.captured(1) + " " + m.captured(2); return true; }
     m = unix_.match(l);
     if (m.hasMatch()) {
-        e.isDir = m.captured(1) == "d"; e.isLink = m.captured(1) == "l"; e.size = e.isDir ? -1 : m.captured(2).toLongLong();
-        e.modified = m.captured(3); e.name = m.captured(4);
+        e.isDir = m.captured(1) == "d"; e.isLink = m.captured(1) == "l"; e.mode = modeFromRwx(m.captured(2)); e.size = e.isDir ? -1 : m.captured(3).toLongLong();
+        e.modified = m.captured(4); e.name = m.captured(5);
         if (e.isLink) { const int a = e.name.indexOf(" -> "); if (a > 0) { e.target = e.name.mid(a + 4); e.name = e.name.left(a); } }
         return true;
     }
@@ -126,6 +137,8 @@ static bool parseMlsdLine(const QString &l, RemoteEntry &e) {
         const QString k = f.left(eq).toLower(), v = f.mid(eq + 1);
         if (k == "type") { const QString t = v.toLower(); if (t == "cdir" || t == "pdir") return false; e.isDir = t == "dir" || t.startsWith("os.unix=slink"); e.isLink = t.startsWith("os.unix=slink"); }
         else if (k == "size" || k == "sizd") e.size = v.toLongLong();
+        else if (k == "unix.mode") { QString o = v; if (o.startsWith("0o", Qt::CaseInsensitive)) o = o.mid(2);   // "0644", some servers "0o644"
+                                     bool ok = false; const int md = o.toInt(&ok, 8); if (ok) e.mode = md; }
         else if (k == "modify" && v.size() >= 12) e.modified = v.left(4) + "-" + v.mid(4, 2) + "-" + v.mid(6, 2) + " " + v.mid(8, 2) + ":" + v.mid(10, 2);
     }
     if (e.isDir) e.size = -1;
@@ -187,6 +200,27 @@ public:
     void makeDir(const QString &name) { enqueueCmd("MKD " + name, [this](const FtpReply &r) { report("Create folder", r); list(); }); }
     void removeEntry(const RemoteEntry &e) {
         enqueueCmd((e.isDir ? "RMD " : "DELE ") + e.name, [this, e](const FtpReply &r) { report((e.isDir ? "Remove folder " : "Delete ") + e.name, r); list(); });
+    }
+    void chmodEntry(const QString &name, int mode) {     // SITE CHMOD: most Unix FTP servers support it (Windows/IIS usually don't)
+        const QString oct = QString::number(mode & 07777, 8).rightJustified(3, '0');
+        enqueueCmd("SITE CHMOD " + oct + " " + name, [this, name, oct](const FtpReply &r) { report("Permissions " + oct + " on " + name, r); list(); });
+    }
+    // A command typed by the user. Commands that open a data connection would leave the queue waiting for
+    // data that never comes, so those are refused here - the panes do listings and transfers.
+    bool rawCommand(const QString &cmd, QString *why = nullptr) {
+        const QString c = cmd.trimmed(), verb = c.section(' ', 0, 0).toUpper();
+        static const QStringList data{"LIST", "NLST", "MLSD", "RETR", "STOR", "STOU", "APPE", "PASV", "EPSV", "PORT", "EPRT", "REST", "ABOR"};
+        static const QStringList session{"USER", "PASS", "AUTH", "PBSZ", "PROT", "CCC", "REIN"};
+        if (c.isEmpty()) { if (why) *why = "type a command"; return false; }
+        if (c.contains('\r') || c.contains('\n')) { if (why) *why = "one command per line"; return false; }
+        if (data.contains(verb)) { if (why) *why = verb + " needs a data connection - use the panes for listings and transfers"; return false; }
+        if (session.contains(verb)) { if (why) *why = verb + " would change the login/encryption - use Connect / the TLS box instead"; return false; }
+        if (!isReady()) { if (why) *why = "not connected"; return false; }
+        enqueueCmd(c, [this, verb](const FtpReply &r) {         // the reply lines themselves are already in the log (<-)
+            emit log(QString("Command %1 finished: %2").arg(verb).arg(r.ok() ? "ok (" + QString::number(r.code) + ")" : "refused (" + QString::number(r.code) + ")"));
+            updatePwd(); list();                              // the command may have changed the folder or the files
+        });
+        return true;
     }
     void renameEntry(const QString &from, const QString &to) {
         enqueueCmd("RNFR " + from, [this, to](const FtpReply &r) {
@@ -252,7 +286,7 @@ private:
     };
     struct Running {                      // the job in progress
         Job job; bool sentData = false, finalSeen = false, dataClosed = false, failed = false;
-        FtpReply final; QSslSocket *data = nullptr; QFile *file = nullptr; qint64 moved = 0; bool storDone = false, aborting = false;
+        FtpReply final; QSslSocket *data = nullptr; QFile *file = nullptr; qint64 moved = 0; bool storDone = false, aborting = false, go = false;   // go: the server said 1xx to STOR - only then may data flow
     };
     QSslSocket *ctrl; QTimer *timeout;
     Site site; Stage stage = Stage::Off; bool ready = false, mlsd = false, protP = false;
@@ -335,7 +369,9 @@ private:
             connect(d, QOverload<const QList<QSslError> &>::of(&QSslSocket::sslErrors), this, [this, d](const QList<QSslError> &e) { onSslErrors(d, e); });
         }
         connect(d, &QSslSocket::readyRead, this, [this, d] { onDataReady(d); });
-        connect(d, &QSslSocket::disconnected, this, [this, d] { if (cur && cur->data == d) { onDataReady(d); cur->dataClosed = true; maybeDone(); } });
+        connect(d, &QSslSocket::disconnected, this, [this, d] { if (cur && cur->data == d) {
+            if (cur->job.kind == Job::Stor && !cur->storDone) emit log(QString("Upload: the data connection closed after %1 bytes, before the whole file was sent").arg(cur->moved));
+            onDataReady(d); cur->dataClosed = true; maybeDone(); } });
         connect(d, &QSslSocket::bytesWritten, this, [this, d](qint64) { if (cur && cur->data == d) pumpUpload(); });
         connect(d, &QSslSocket::encryptedBytesWritten, this, [this, d](qint64) { if (cur && cur->data == d) pumpUpload(); });
         connect(d, SOCKET_ERROR_SIGNAL, this, [this, d](QAbstractSocket::SocketError e) {
@@ -372,7 +408,9 @@ private:
         else if (cur->job.buffer) cur->job.buffer->append(chunk);
     }
     void pumpUpload() {
-        if (!cur || cur->job.kind != Job::Stor || !cur->file || !cur->data || cur->dataClosed) return;
+        // Data may only be sent after the server's 1xx reply to STOR: some servers (e.g. pyftpdlib, often with TLS)
+        // throw away whatever arrives on the data connection before the transfer has started -> a cut-off file.
+        if (!cur || cur->job.kind != Job::Stor || !cur->file || !cur->data || cur->dataClosed || !cur->go) return;
         QSslSocket *d = cur->data;
         auto pending = [d] { return d->bytesToWrite() + d->encryptedBytesToWrite(); };
         if (cur->storDone) {
@@ -383,7 +421,12 @@ private:
         }
         while (pending() < 256 * 1024) {
             const QByteArray chunk = cur->file->read(64 * 1024);
-            if (chunk.isEmpty()) { cur->storDone = true; if (pending() == 0) d->disconnectFromHost(); return; }
+            if (chunk.isEmpty()) {
+                cur->storDone = true;
+                emit log(QString("Upload: all %1 of %2 bytes handed to the connection%3").arg(cur->moved).arg(cur->job.size).arg(cur->file->error() != QFileDevice::NoError ? " (read error: " + cur->file->errorString() + ")" : ""));
+                if (pending() == 0) d->disconnectFromHost();
+                return;
+            }
             d->write(chunk); cur->moved += chunk.size(); emit progress(cur->job.tag, cur->moved, cur->job.size);
         }
         armTimeout();
@@ -422,7 +465,7 @@ private:
         if (setupCb) { auto cb = setupCb; setupCb = nullptr; cb(r); return; }       // PASV / EPSV answer
         if (!cur) { if (swallow > 0 && (r.code == 225 || r.code == 226)) swallow--; return; }   // ABOR's own answer, or unsolicited
         if (cur->aborting && (r.code == 225 || r.code == 226) && !cur->finalSeen) { FtpReply a; a.code = 426; a.text = "aborted"; cur->final = a; cur->finalSeen = true; cur->dataClosed = true; maybeDone(); return; }
-        if (r.code < 200) { if (cur->job.prelim) cur->job.prelim(r); if (cur->job.kind == Job::Stor) pumpUpload(); armTimeout(); return; }
+        if (r.code < 200) { if (cur->job.prelim) cur->job.prelim(r); if (cur->job.kind == Job::Stor) { cur->go = true; pumpUpload(); } armTimeout(); return; }
         cur->final = r; cur->finalSeen = true;
         if (!r.ok() && cur->data) { cur->dataClosed = true; }
         maybeDone();
@@ -465,9 +508,14 @@ private:
                 emit loggedIn(); next(); return;
             }
             const QString c = steps->takeFirst(); rawSend(c);
-            setupCb = [this, c, run](const FtpReply &r) {
+            setupCb = [this, c, run, steps](const FtpReply &r) {
                 if (c == "PROT P") { protP = r.ok(); if (!protP) emit log("PROT P refused - data connections will NOT be encrypted."); }
-                if (c == "FEAT" && r.ok()) mlsd = r.text.toUpper().contains("MLSD") || r.text.toUpper().contains("MLST");
+                if (c == "FEAT" && r.ok()) {
+                    mlsd = r.text.toUpper().contains("MLSD") || r.text.toUpper().contains("MLST");
+                    // servers that can list permissions (unix.mode) often leave it off by default: ask for it, so the
+                    // Permissions dialog starts from the real mode
+                    if (mlsd && r.text.toLower().contains("unix.mode")) steps->prepend("OPTS MLST type;size;modify;unix.mode;");
+                }
                 if (c == "PWD" && r.code == 257) { const int a = r.text.indexOf('"'), b = r.text.indexOf('"', a + 1); if (a >= 0 && b > a) { pwd = r.text.mid(a + 1, b - a - 1); emit pathChanged(pwd); } }
                 (*run)();
             };
@@ -539,13 +587,44 @@ private:
 
 // -----------------------------
 // One side of the window: your computer or a server
+// Permissions: read/write/execute for owner, group and others, kept in sync with the octal number (755 ...)
+class ChmodDialog : public QDialog {
+public:
+    QCheckBox *bits[9]; QLineEdit *octal;
+    ChmodDialog(int mode, const QString &what, QWidget *parent) : QDialog(parent) {
+        setWindowTitle("Permissions");
+        auto v = new QVBoxLayout(this); v->addWidget(new QLabel(what));
+        auto g = new QGridLayout; const char *who[3] = {"Owner", "Group", "Others"}, *what3[3] = {"Read", "Write", "Execute"};
+        for (int c = 0; c < 3; c++) g->addWidget(new QLabel(QString("<b>%1</b>").arg(what3[c])), 0, c + 1, Qt::AlignCenter);
+        for (int rr = 0; rr < 3; rr++) {
+            g->addWidget(new QLabel(who[rr]), rr + 1, 0);
+            for (int c = 0; c < 3; c++) { bits[rr * 3 + c] = new QCheckBox; g->addWidget(bits[rr * 3 + c], rr + 1, c + 1, Qt::AlignCenter);
+                connect(bits[rr * 3 + c], &QCheckBox::toggled, this, [this] { syncFromBoxes(); }); }
+        }
+        v->addLayout(g);
+        auto row = new QHBoxLayout; octal = new QLineEdit; octal->setMaxLength(4); octal->setValidator(new QRegularExpressionValidator(QRegularExpression("[0-7]{3,4}"), octal));
+        row->addWidget(new QLabel("Number:")); row->addWidget(octal); v->addLayout(row);
+        connect(octal, &QLineEdit::textEdited, this, [this] { syncFromNumber(); });
+        auto bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        connect(bb, &QDialogButtonBox::accepted, this, &QDialog::accept); connect(bb, &QDialogButtonBox::rejected, this, &QDialog::reject); v->addWidget(bb);
+        setMode(mode >= 0 ? mode : 0644);
+    }
+    int mode() const { bool ok = false; const int m = octal->text().toInt(&ok, 8); return ok ? m : -1; }
+    void setMode(int m) { octal->setText(QString::number(m & 07777, 8).rightJustified(3, '0')); syncFromNumber(); }
+private:
+    bool busy = false;
+    void syncFromBoxes() { if (busy) return; busy = true; int m = mode() & 07000; for (int i = 0; i < 9; i++) if (bits[i]->isChecked()) m |= 1 << (8 - i);
+        octal->setText(QString::number(m, 8).rightJustified(3, '0')); busy = false; }
+    void syncFromNumber() { if (busy) return; busy = true; const int m = mode(); if (m >= 0) for (int i = 0; i < 9; i++) bits[i]->setChecked(m & (1 << (8 - i))); busy = false; }
+};
+
 class Pane : public QWidget {
     Q_OBJECT
 public:
     QString side;
     FtpClient *ftp = nullptr;
     QStackedWidget *stack; QTreeView *localView; QFileSystemModel *localModel; QTreeWidget *remoteView;
-    QLineEdit *pathEdit; QLabel *title; QPushButton *btnUp, *btnRefresh, *btnMkdir, *btnDelete, *btnRename, *btnLocal, *btnRemote;
+    QLineEdit *pathEdit; QLabel *title; QPushButton *btnUp, *btnRefresh, *btnMkdir, *btnDelete, *btnRename, *btnPerm, *btnLocal, *btnRemote;
     QVector<RemoteEntry> entries;
 
     explicit Pane(const QString &side, QWidget *parent = nullptr) : QWidget(parent), side(side) {
@@ -553,10 +632,10 @@ public:
         title = new QLabel("<b>" + side + "</b> - this computer"); v->addWidget(title);
         auto bar = new QHBoxLayout; bar->setSpacing(4);
         btnUp = new QPushButton("Up"); btnRefresh = new QPushButton("Refresh"); btnMkdir = new QPushButton("New folder");
-        btnDelete = new QPushButton("Delete"); btnRename = new QPushButton("Rename");
+        btnDelete = new QPushButton("Delete"); btnRename = new QPushButton("Rename"); btnPerm = new QPushButton("Permissions");
         btnLocal = new QPushButton("Computer"); btnRemote = new QPushButton("Server"); btnLocal->setCheckable(true); btnRemote->setCheckable(true);
         auto grp = new QButtonGroup(this); grp->addButton(btnLocal); grp->addButton(btnRemote); btnLocal->setChecked(true); btnRemote->setEnabled(false);
-        for (QPushButton *b : {btnUp, btnRefresh, btnMkdir, btnDelete, btnRename}) bar->addWidget(b);
+        for (QPushButton *b : {btnUp, btnRefresh, btnMkdir, btnDelete, btnRename, btnPerm}) bar->addWidget(b);
         bar->addStretch(); bar->addWidget(btnLocal); bar->addWidget(btnRemote);
         v->addLayout(bar);
         pathEdit = new QLineEdit; v->addWidget(pathEdit);
@@ -583,6 +662,18 @@ public:
         });
         connect(btnDelete, &QPushButton::clicked, this, [this] { deleteSelected(); });
         connect(btnRename, &QPushButton::clicked, this, [this] { renameSelected(); });
+        connect(btnPerm, &QPushButton::clicked, this, [this] { permissionsSelected(); });
+        for (QAbstractItemView *view : {static_cast<QAbstractItemView *>(localView), static_cast<QAbstractItemView *>(remoteView)}) {   // right-click menu
+            view->setContextMenuPolicy(Qt::CustomContextMenu);
+            connect(view, &QWidget::customContextMenuRequested, this, [this, view](const QPoint &pt) {
+                QMenu m; m.addAction("Permissions...", this, [this] { permissionsSelected(); });
+                QMenu *quick = m.addMenu("Set permissions");
+                quick->addAction("644  (normal file: owner writes, everyone reads)", this, [this] { permissionsSelected(0644); });
+                quick->addAction("755  (folder or script: owner writes, everyone reads/runs)", this, [this] { permissionsSelected(0755); });
+                quick->addAction("600  (private: only the owner)", this, [this] { permissionsSelected(0600); });
+                m.addSeparator(); m.addAction("Rename...", this, [this] { renameSelected(); });
+                m.addAction("Delete", this, [this] { deleteSelected(); }); m.exec(view->viewport()->mapToGlobal(pt)); });
+        }
         connect(btnLocal, &QPushButton::clicked, this, [this] { showLocal(); });
         connect(btnRemote, &QPushButton::clicked, this, [this] { showRemote(); });
     }
@@ -624,6 +715,44 @@ public:
             const QStringList sel = selectedLocal(); if (sel.isEmpty()) return;
             if (QMessageBox::question(this, "Delete", QString("Delete %1 item(s) from this computer?").arg(sel.size())) != QMessageBox::Yes) return;
             for (const QString &p : sel) { QFileInfo fi(p); if (fi.isDir()) QDir(p).removeRecursively(); else QFile::remove(p); }
+        }
+    }
+    // Permissions of the selected item(s): SITE CHMOD on a server, the file system's permissions on this computer.
+    // forcedMode >= 0 skips the dialog (used by the tests).
+    void permissionsSelected(int forcedMode = -1) {
+        if (isRemote()) {
+            const QVector<RemoteEntry> sel = selectedRemote(); if (sel.isEmpty() || !ftp) return;
+            int mode = forcedMode;
+            if (mode < 0) { ChmodDialog d(sel[0].mode, sel.size() == 1 ? "Permissions of " + sel[0].name + (sel[0].mode < 0 ? " (the server didn't list them - 644 shown)" : "")
+                                                                      : QString("Permissions of %1 items").arg(sel.size()), this);
+                            if (d.exec() != QDialog::Accepted || d.mode() < 0) return;
+                            mode = d.mode(); }
+            for (const RemoteEntry &e : sel) ftp->chmodEntry(e.name, mode);
+        } else {
+            const QStringList sel = selectedLocal(); if (sel.isEmpty()) return;
+            auto toMode = [](QFileDevice::Permissions p) { int m = 0; if (p & QFileDevice::ReadOwner) m |= 0400; if (p & QFileDevice::WriteOwner) m |= 0200; if (p & QFileDevice::ExeOwner) m |= 0100;
+                if (p & QFileDevice::ReadGroup) m |= 040;
+                if (p & QFileDevice::WriteGroup) m |= 020;
+                if (p & QFileDevice::ExeGroup) m |= 010;
+                if (p & QFileDevice::ReadOther) m |= 04;
+                if (p & QFileDevice::WriteOther) m |= 02;
+                if (p & QFileDevice::ExeOther) m |= 01;
+                return m; };
+            int mode = forcedMode;
+            if (mode < 0) { ChmodDialog d(toMode(QFile(sel[0]).permissions()), sel.size() == 1 ? "Permissions of " + QFileInfo(sel[0]).fileName() : QString("Permissions of %1 items").arg(sel.size()), this);
+                            if (d.exec() != QDialog::Accepted || d.mode() < 0) return;
+                            mode = d.mode(); }
+            QFileDevice::Permissions p;
+            if (mode & 0400) p |= QFileDevice::ReadOwner | QFileDevice::ReadUser;
+            if (mode & 0200) p |= QFileDevice::WriteOwner | QFileDevice::WriteUser;
+            if (mode & 0100) p |= QFileDevice::ExeOwner | QFileDevice::ExeUser;
+            if (mode & 040) p |= QFileDevice::ReadGroup;
+            if (mode & 020) p |= QFileDevice::WriteGroup;
+            if (mode & 010) p |= QFileDevice::ExeGroup;
+            if (mode & 04) p |= QFileDevice::ReadOther;
+            if (mode & 02) p |= QFileDevice::WriteOther;
+            if (mode & 01) p |= QFileDevice::ExeOther;
+            for (const QString &f : sel) QFile::setPermissions(f, p);
         }
     }
     void renameSelected() {
@@ -754,6 +883,13 @@ public:
     Pane *paneL = nullptr, *paneR = nullptr;
     QuickConnect *qcLeft = nullptr, *qcRight = nullptr;
     QTreeWidget *queueView = nullptr; QPlainTextEdit *logView = nullptr;
+    QComboBox *cmdSide = nullptr; QLineEdit *cmdEdit = nullptr;
+    bool sendCommand(const QString &side, const QString &cmd) {        // the command box under the log
+        Pane *pn = side == "L" ? paneL : paneR; QString why;
+        if (!pn->ftp || !pn->ftp->isReady()) { logView->appendPlainText(QString("Command: the %1 pane is not connected to a server.").arg(side == "L" ? "left" : "right")); return false; }
+        if (!pn->ftp->rawCommand(cmd, &why)) { logView->appendPlainText("Command not sent: " + why); return false; }
+        return true;
+    }
     void connectSide(bool left) {
         const Site s = (left ? qcLeft : qcRight)->site();
         if (s.host.isEmpty()) { statusBar()->showMessage("Enter a host first.", 4000); return; }
@@ -762,7 +898,7 @@ public:
         if (pane->ftp) { pane->ftp->disconnect(this); pane->ftp->disconnectFromHost(); pane->ftp->deleteLater(); pane->ftp = nullptr; }
         FtpClient *f = new FtpClient(this); pane->ftp = f;
         const QString who = left ? "[L] " : "[R] ";
-        connect(f, &FtpClient::log, this, [this, who](const QString &m) { logView->appendPlainText(who + m); });
+        connect(f, &FtpClient::log, this, [this, who](const QString &m) { logView->appendPlainText(QTime::currentTime().toString("[hh:mm:ss] ") + who + m); });
         connect(f, &FtpClient::loggedIn, this, [this, pane, f, s] {
             pane->btnRemote->setEnabled(true); pane->showRemote();
             if (!s.initialDir.isEmpty()) f->changeDir(s.initialDir); else f->list();
@@ -865,7 +1001,14 @@ private:
         logView = new QPlainTextEdit; logView->setReadOnly(true);
         QFont mono = QFontDatabase::systemFont(QFontDatabase::FixedFont); mono.setPointSize(9); logView->setFont(mono);
         logView->setStyleSheet("background-color: #1e1e1e; color: #d4d4d4; border: 1px solid #333;");
-        auto bottom = new QTabWidget; bottom->addTab(queueView, "Transfers"); bottom->addTab(logView, "Log");
+        auto logPage = new QWidget; auto lv = new QVBoxLayout(logPage); lv->setContentsMargins(0, 0, 0, 0); lv->addWidget(logView, 1);
+        auto cmdRow = new QHBoxLayout; cmdSide = new QComboBox; cmdSide->addItems({"Left server", "Right server"});
+        cmdEdit = new QLineEdit; cmdEdit->setPlaceholderText("FTP command for that server, e.g. SITE HELP, STAT, SIZE file.zip, SITE CHMOD 755 run.sh");
+        auto cmdBtn = new QPushButton("Send");
+        connect(cmdBtn, &QPushButton::clicked, this, [this] { if (sendCommand(cmdSide->currentIndex() == 0 ? "L" : "R", cmdEdit->text())) cmdEdit->clear(); });
+        connect(cmdEdit, &QLineEdit::returnPressed, cmdBtn, &QPushButton::click);
+        cmdRow->addWidget(cmdSide); cmdRow->addWidget(cmdEdit, 1); cmdRow->addWidget(cmdBtn); lv->addLayout(cmdRow);
+        auto bottom = new QTabWidget; bottom->addTab(queueView, "Transfers"); bottom->addTab(logPage, "Log");
         auto vsplit = new QSplitter(Qt::Vertical); vsplit->addWidget(split); vsplit->addWidget(bottom); vsplit->setStretchFactor(0, 3); vsplit->setStretchFactor(1, 1);
         mainLayout->addWidget(vsplit, 1);
         statusBar()->showMessage("Ready");
